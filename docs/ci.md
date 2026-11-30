@@ -13,7 +13,7 @@ Plan für eine saubere, schrittweise aufgebaute CI (GitHub Actions). Jede Phase 
 
 - **Ein Workflow pro Thema**, klarer `name:` – so sind die Check-Namen im PR selbsterklärend.
 - Überall `permissions: contents: read`; `contents: write` nur im Release-Workflow.
-- Überall `concurrency` mit `cancel-in-progress: true` (beim Release-Workflow `false`).
+- Rust- und Flatpak-Checks ersetzen ältere Läufe. Der Release-Workflow stellt Merges in eine Warteschlange.
 - Triggers: `push` + `pull_request`, jeweils mit `paths`-Filter.
 - Gleiche Befehle lokal wie in CI (siehe Abschnitt 9, Makefile).
 
@@ -24,7 +24,7 @@ Plan für eine saubere, schrittweise aufgebaute CI (GitHub Actions). Jede Phase 
 | `markdownlint.yml` | push/PR (nur `*.md`, Config, Workflow) | Markdown-Lint | 0 – bereits umgesetzt |
 | `rust.yml` | push/PR (nur `crates/**`, `Cargo.*`, `rust-toolchain.toml`) | fmt, clippy, test, deny | 1 – umgesetzt |
 | `flatpak.yml` | push/PR (nur `flatpak/**`, `crates/**`, `data/**`, `Cargo.*`) | Flatpak-Build + Artifact | 2 – umgesetzt |
-| `release.yml` | Tag `v*` | Bundle bauen, SHA256, GitHub Release | 3 – mit M3 |
+| `release.yml` | Merge in den Standardbranch | Flatpak und SHA-256 als GitHub Release | 3 – umgesetzt |
 | Dependabot | wöchentlich | PRs für Actions + Cargo-Crates | 1 – mit M0 |
 
 ## 4. Phase 0 – Doku-Lint (umgesetzt)
@@ -228,6 +228,6 @@ flatpak-build:
 | 0 | `markdownlint.yml` + `.markdownlint.json` | PR-Check grün – erfüllt |
 | 1 | `rust-toolchain.toml`, `deny.toml`, `rust.yml`, `dependabot.yml`, Makefile | erster Code-PR hat grüne Checks fmt/clippy/test/deny |
 | 2 | `flatpak.yml`, `flatpak/cargo-sources.json` | PR mit Manifest-Änderung baut `cloudsave.flatpak` als Artifact |
-| 3 | `release.yml` + Environment `release` | Tag `v0.1.0` erzeugt GitHub Release mit `.flatpak` + SHA256 |
+| 3 | `release.yml` | Merge in den Standardbranch erzeugt ein GitHub Release mit Flatpak und SHA-256-Prüfsumme |
 
 Optional später: CodeQL (Rust-Support) als weiterer Check, Nightly/MSRV-Matrix für Tests.
