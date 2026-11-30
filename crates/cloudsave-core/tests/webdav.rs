@@ -178,6 +178,8 @@ fn handle_conn_mode(
 
 #[test]
 fn webdav_backend_roundtrip_via_mock_server() {
+    use cloudsave_core::{sync_with_check, SyncCheck, TransferControl};
+
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("quelle");
     let srv = tmp.path().join("srv");
@@ -189,10 +191,20 @@ fn webdav_backend_roundtrip_via_mock_server() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let srv2 = srv.clone();
+    let listings = Arc::new(AtomicUsize::new(0));
+    let server_listings = listings.clone();
     thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let srv3 = srv2.clone();
-            thread::spawn(move || handle_conn(s, &srv3));
+            let listings = server_listings.clone();
+            thread::spawn(move || {
+                handle_conn_mode(s, &srv3, |method, _| {
+                    if method == "PROPFIND" {
+                        listings.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None
+                })
+            });
         }
     });
 
@@ -220,10 +232,26 @@ fn webdav_backend_roundtrip_via_mock_server() {
         b"zwei"
     );
 
+    let sync_changes = || {
+        sync_with_check(
+            &cfg,
+            &state_path,
+            &TransferControl::default(),
+            SyncCheck::Changes,
+            |_| {},
+        )
+        .unwrap()
+    };
+    let unchanged = sync_changes();
+    assert!(unchanged.is_unchanged(), "{:?}", unchanged.errors);
+    assert_eq!(unchanged.skipped, 2);
+    assert_eq!(listings.load(Ordering::Relaxed), 0);
+
     fs::write(src.join("a.txt"), b"hallo webdav neu").unwrap();
-    let r = sync(&cfg, &state_path).unwrap();
+    let r = sync_changes();
     assert_eq!(r.uploaded, 1);
     assert_eq!(r.skipped, 1);
+    assert_eq!(listings.load(Ordering::Relaxed), 0);
     assert_eq!(
         fs::read(srv.join("base/quelle/a.txt")).unwrap(),
         b"hallo webdav neu"
@@ -233,6 +261,7 @@ fn webdav_backend_roundtrip_via_mock_server() {
     fs::write(srv.join("base/quelle/a.txt"), b"truncated").unwrap();
     let repaired = sync(&cfg, &state_path).unwrap();
     assert_eq!(repaired.uploaded, 2, "{:?}", repaired.errors);
+    assert_eq!(listings.load(Ordering::Relaxed), 2);
     assert_eq!(
         fs::read(srv.join("base/quelle/unter/b.txt")).unwrap(),
         b"zwei"
@@ -243,12 +272,83 @@ fn webdav_backend_roundtrip_via_mock_server() {
     );
 
     fs::remove_file(src.join("unter/b.txt")).unwrap();
-    let r = sync(&cfg, &state_path).unwrap();
+    let r = sync_changes();
     assert_eq!(r.deleted, 1);
+    assert_eq!(listings.load(Ordering::Relaxed), 2);
     assert!(!srv.join("base/quelle/unter/b.txt").exists());
 
     let backend = backend_for(&cfg.targets[0]).unwrap();
     backend.test_connection().unwrap();
+}
+
+#[test]
+fn webdav_sync_checks_destination_folders_concurrently_and_reports_progress() {
+    use cloudsave_core::{sync_with_progress, Progress};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let remote = temp.path().join("remote");
+    let state_path = temp.path().join("state.db");
+    fs::create_dir_all(source.join("subfolder")).unwrap();
+    fs::write(source.join("a.txt"), b"first file").unwrap();
+    fs::write(source.join("subfolder/b.txt"), b"second file").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/dav", listener.local_addr().unwrap());
+    let listing_gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let server_gate = listing_gate.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let remote = remote.clone();
+            let gate = server_gate.clone();
+            thread::spawn(move || {
+                handle_conn_mode(stream, &remote, |method, path| {
+                    if method == "PROPFIND" && path.starts_with("dav/source/") {
+                        let (arrivals, changed) = &*gate;
+                        let mut arrivals = arrivals.lock().unwrap();
+                        *arrivals += 1;
+                        changed.notify_all();
+                        // The first listing cannot succeed until the other is in flight.
+                        let (_arrivals, wait) = changed
+                            .wait_timeout_while(arrivals, Duration::from_secs(5), |n| *n < 2)
+                            .unwrap();
+                        if wait.timed_out() {
+                            return Some(Fault::HttpError);
+                        }
+                    }
+                    None
+                });
+            });
+        }
+    });
+
+    std::env::set_var("CLOUDSAVE_WEBDAV_PASSWORD", "pw");
+    let config = Config {
+        folders: vec![source],
+        targets: vec![Target::Webdav {
+            url,
+            user: "qa-user".into(),
+        }],
+        settings: Settings::default(),
+    };
+    let initial = sync(&config, &state_path).unwrap();
+    assert_eq!(initial.uploaded, 2, "{:?}", initial.errors);
+    assert_eq!(*listing_gate.0.lock().unwrap(), 0);
+
+    let mut folder_progress = Vec::new();
+    let report = sync_with_progress(&config, &state_path, |progress| {
+        if let Progress::CheckingDestination { completed, total } = progress {
+            folder_progress.push((completed, total));
+        }
+    })
+    .unwrap();
+    assert_eq!(*listing_gate.0.lock().unwrap(), 2);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.uploaded, 0);
+    assert_eq!(folder_progress, [(0, 2), (1, 2), (2, 2)]);
 }
 
 #[test]

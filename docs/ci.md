@@ -13,7 +13,7 @@ Plan für eine saubere, schrittweise aufgebaute CI (GitHub Actions). Jede Phase 
 
 - **Ein Workflow pro Thema**, klarer `name:` – so sind die Check-Namen im PR selbsterklärend.
 - Überall `permissions: contents: read`; `contents: write` nur im Release-Workflow.
-- Überall `concurrency` mit `cancel-in-progress: true` (beim Release-Workflow `false`).
+- Rust- und Flatpak-Checks ersetzen ältere Läufe. Der Release-Workflow stellt Merges in eine Warteschlange.
 - Triggers: `push` + `pull_request`, jeweils mit `paths`-Filter.
 - Gleiche Befehle lokal wie in CI (siehe Abschnitt 9, Makefile).
 
@@ -24,7 +24,7 @@ Plan für eine saubere, schrittweise aufgebaute CI (GitHub Actions). Jede Phase 
 | `markdownlint.yml` | push/PR (nur `*.md`, Config, Workflow) | Markdown-Lint | 0 – bereits umgesetzt |
 | `rust.yml` | push/PR (nur `crates/**`, `Cargo.*`, `rust-toolchain.toml`) | fmt, clippy, test, deny | 1 – umgesetzt |
 | `flatpak.yml` | push/PR (nur `flatpak/**`, `crates/**`, `data/**`, `Cargo.*`) | Flatpak-Build + Artifact | 2 – umgesetzt |
-| `release.yml` | Tag `v*` | Bundle bauen, SHA256, GitHub Release | 3 – mit M3 |
+| `release.yml` | Merge in den Standardbranch | Flatpak und SHA-256 als GitHub Release | 3 – umgesetzt |
 | Dependabot | wöchentlich | PRs für Actions + Cargo-Crates | 1 – mit M0 |
 
 ## 4. Phase 0 – Doku-Lint (umgesetzt)
@@ -163,49 +163,19 @@ Hinweise:
 - `flatpak/cargo-sources.json` (Output von `flatpak-cargo-generator`) wird committhet; der Schritt „Vendored Cargo-Sources aktuell“ stellt sicher, dass er bei `Cargo.lock`-Änderungen neu erzeugt wurde.
 - Actions: [flatpak/flatpak-github-actions](https://github.com/flatpak/flatpak-github-actions) (`flatpak-builder@v6`).
 
-## 7. Phase 3 – Release & Flathub (mit M3)
+## 7. Releases nach dem Merge
 
-`.github/workflows/release.yml`, läuft nur auf Tags `v*`:
+Der Workflow `.github/workflows/release.yml` startet nach jedem Merge in den
+Standardbranch. Er baut den exakten Merge-Commit und erhöht die Patch-Version
+des höchsten vorhandenen Release-Tags. Die Versionsnummer wird beim Build in
+Cargo und in die AppStream-Metadaten übernommen.
 
-```yaml
-name: Release
+Der Workflow veröffentlicht das Release erst, wenn das Flatpak und seine
+SHA-256-Prüfsumme hochgeladen sind. Beide Dateien verwenden die Namen, die auf
+der Downloadseite verlinkt sind. Bei einem Fehler kann der Lauf in GitHub Actions
+erneut gestartet werden. Ein bereits veröffentlichter Commit wird übersprungen.
 
-on:
-  push:
-    tags:
-      - 'v*'
-
-permissions:
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
-jobs:
-  release:
-    name: Release
-    runs-on: ubuntu-latest
-    environment: release
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
-      options: --privileged
-    steps:
-      - uses: actions/checkout@v7
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          manifest-path: flatpak/org.cloudsave.Cloudsave.yml
-          bundle: cloudsave.flatpak
-      - run: sha256sum cloudsave.flatpak > cloudsave.flatpak.sha256
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            cloudsave.flatpak
-            cloudsave.flatpak.sha256
-```
-
-- Das GitHub-`environment: release` kann in den Repo-Einstellungen Required Reviewers bekommen – so wird kein Release ohne Freigabe gebaut.
-- Flathub-Veröffentlichung läuft separat über das Flathub-Repo (`flathub/org.cloudsave.Cloudsave`), das auf den Tag im GitHub-Repo zeigt; optional direkter Deploy per `flatpak/flatpak-github-actions/flat-manager@v6` mit Token aus dem Secret `FLATHUB_TOKEN`.
+Flathub-Veröffentlichungen laufen separat.
 
 ## 8. Abhängigkeiten aktuell halten
 
@@ -258,6 +228,6 @@ flatpak-build:
 | 0 | `markdownlint.yml` + `.markdownlint.json` | PR-Check grün – erfüllt |
 | 1 | `rust-toolchain.toml`, `deny.toml`, `rust.yml`, `dependabot.yml`, Makefile | erster Code-PR hat grüne Checks fmt/clippy/test/deny |
 | 2 | `flatpak.yml`, `flatpak/cargo-sources.json` | PR mit Manifest-Änderung baut `cloudsave.flatpak` als Artifact |
-| 3 | `release.yml` + Environment `release` | Tag `v0.1.0` erzeugt GitHub Release mit `.flatpak` + SHA256 |
+| 3 | `release.yml` | Merge in den Standardbranch erzeugt ein GitHub Release mit Flatpak und SHA-256-Prüfsumme |
 
 Optional später: CodeQL (Rust-Support) als weiterer Check, Nightly/MSRV-Matrix für Tests.
