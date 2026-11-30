@@ -1,7 +1,7 @@
 //! Bounded activity shared by the workers, dashboard and tray.
 use cloudsave_core::{
-    Config, FinishedJob, JobHistory, Progress, RestoreReport, SyncReport, Target, TransferControl,
-    TransferProgress, TransferStatus,
+    Config, FinishedJob, JobHistory, Progress, RestoreReport, SyncCheck, SyncReport, Target,
+    TransferControl, TransferProgress, TransferStatus,
 };
 use gtk4::{gio, glib, prelude::*};
 use std::{
@@ -58,11 +58,13 @@ pub struct ActiveEntry {
     pub entry: Entry,
     pub control_status: TransferStatus,
     pub fraction: Option<(u64, u64)>,
+    pub modifying_destination: bool,
 }
 
 struct ActiveJob {
     entry: Entry,
     control: TransferControl,
+    modifying_destination: bool,
 }
 
 #[derive(Default)]
@@ -180,6 +182,7 @@ impl ActiveJob {
         ActiveEntry {
             entry,
             control_status,
+            modifying_destination: self.modifying_destination,
             fraction: measurement.and_then(|file| {
                 file.total
                     .filter(|total| *total > 0)
@@ -274,6 +277,7 @@ impl Job {
                 detail: "Wird vorbereitet …".into(),
             },
             control: control.clone(),
+            modifying_destination: false,
         });
         Self {
             id,
@@ -286,10 +290,19 @@ impl Job {
         &self.control
     }
     pub fn progress(&self, progress: Progress) {
+        let modifies_destination = matches!(
+            &progress,
+            Progress::Uploading { .. }
+                | Progress::Deleting { .. }
+                | Progress::RemovingFolder { .. }
+        );
         let detail = match progress {
             Progress::Scanning => "Ordner werden geprüft …".into(),
             Progress::Checking { completed, total } => {
                 format!("{completed}/{total} Dateien geprüft")
+            }
+            Progress::CheckingDestination { completed, total } => {
+                format!("{completed}/{total} Zielordner geprüft")
             }
             Progress::Uploading { path, target } => {
                 format!("Upload: {} → {target}", path.display())
@@ -308,7 +321,12 @@ impl Job {
             .filter(|job| job.entry.id == self.id)
         {
             job.entry.detail = detail;
+            job.modifying_destination |= modifies_destination;
         }
+    }
+    fn discard(mut self) {
+        state().active.take();
+        self.finished = true;
     }
     fn finish(mut self, detail: String, outcome: Option<Outcome<'_>>) {
         self.complete(detail, outcome);
@@ -370,16 +388,25 @@ impl Drop for Job {
 }
 pub fn sync(
     config: &cloudsave_core::Config,
-    state: &std::path::Path,
+    state_path: &std::path::Path,
     control: TransferControl,
+    check: SyncCheck,
 ) -> cloudsave_core::Result<SyncReport> {
     let _operation = OPERATIONS.try_lock().map_err(|_| {
         cloudsave_core::Error("Ein anderer Datei-Auftrag läuft bereits. Bitte kurz warten.".into())
     })?;
     let job = Job::start("Synchronisierung", control);
-    let result = cloudsave_core::sync_controlled(config, state, job.control(), |progress| {
-        job.progress(progress)
-    });
+    let result =
+        cloudsave_core::sync_with_check(config, state_path, job.control(), check, |progress| {
+            job.progress(progress)
+        });
+    if check == SyncCheck::Changes
+        && result.as_ref().is_ok_and(SyncReport::is_unchanged)
+        && state().last_sync_succeeded != Some(false)
+    {
+        job.discard();
+        return result;
+    }
     let detail = match &result {
         Ok(report) if report.cancelled => format!("Abgebrochen · {} hochgeladen", report.uploaded),
         Ok(report) if !report.attempted && report.errors.is_empty() => {

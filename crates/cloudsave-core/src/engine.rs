@@ -32,10 +32,24 @@ pub struct TargetSyncReport {
 }
 
 impl SyncReport {
+    pub fn has_changes(&self) -> bool {
+        self.uploaded != 0 || self.deleted != 0 || !self.removed_folders.is_empty()
+    }
+
+    pub fn is_unchanged(&self) -> bool {
+        !self.has_changes() && !self.cancelled && self.errors.is_empty()
+    }
+
     fn target_error(&mut self, index: usize, error: String) {
         self.targets[index].errors.push(error.clone());
         self.errors.push(error);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCheck {
+    Full,
+    Changes,
 }
 
 /// Bounded parallelism for listings and uploads; WebDAV servers such as Hetzner
@@ -91,8 +105,18 @@ pub fn sync_controlled(
     control: &TransferControl,
     progress: impl FnMut(crate::Progress),
 ) -> Result<SyncReport> {
+    sync_with_check(config, state_path, control, SyncCheck::Full, progress)
+}
+
+pub fn sync_with_check(
+    config: &Config,
+    state_path: &Path,
+    control: &TransferControl,
+    check: SyncCheck,
+    progress: impl FnMut(crate::Progress),
+) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let result = sync_run(config, state_path, control, progress, &mut report);
+    let result = sync_run(config, state_path, control, check, progress, &mut report);
     if control.is_cancelled() {
         report.cancelled = true;
     } else {
@@ -105,6 +129,7 @@ fn sync_run(
     config: &Config,
     state_path: &Path,
     control: &TransferControl,
+    check: SyncCheck,
     mut progress: impl FnMut(crate::Progress),
     report: &mut SyncReport,
 ) -> Result<()> {
@@ -276,6 +301,7 @@ fn sync_run(
         };
         let prefix = target_prefix(target)?;
         let mut deletable_sources = complete_sources.clone();
+        let verify_unchanged = check == SyncCheck::Full || matches!(target, Target::Local { .. });
 
         // Phase 1: classify every scanned file against the persisted state. The
         // destination listings and uploads are batched afterwards so they can run
@@ -329,6 +355,13 @@ fn sync_run(
                 },
                 Some(_) | None => (false, false),
             };
+            if unchanged && !verify_unchanged && owner.as_ref() == Some(source) {
+                if refresh_mtime {
+                    state.update_mtime(&skey, *mtime)?;
+                }
+                report.skipped += 1;
+                continue;
+            }
             let task = FileTask {
                 skey,
                 key: key.clone(),
@@ -353,39 +386,61 @@ fn sync_run(
             }
         }
 
+        progress(crate::Progress::Checking {
+            completed: scanned.len(),
+            total: scanned.len(),
+        });
+
         // Phase 2: read the destination folders holding unchanged candidates in
         // parallel; one listing per folder, not one per file.
         let mut destination_files: HashMap<PathBuf, HashMap<PathBuf, Option<u64>>> = HashMap::new();
         let mut listing_failed = false;
-        if !needed_parents.is_empty() {
-            let queue = Mutex::new(VecDeque::from(needed_parents.clone()));
+        let total = needed_parents.len();
+        if total > 0 {
+            progress(crate::Progress::CheckingDestination {
+                completed: 0,
+                total,
+            });
+            let queue = Mutex::new(VecDeque::from(needed_parents));
             let (tx, rx) = mpsc::channel();
-            let workers = TRANSFER_WORKERS.min(needed_parents.len());
+            let workers = TRANSFER_WORKERS.min(total);
             std::thread::scope(|scope| -> Result<()> {
                 for _ in 0..workers {
                     let queue = &queue;
-                    let tx = &tx;
+                    let tx = tx.clone();
                     let backend = &*backend;
-                    scope.spawn(move || {
-                        while let Some(parent) = queue
+                    scope.spawn(move || loop {
+                        // Release the queue lock before starting the directory request.
+                        let next = queue
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
-                            .pop_front()
-                        {
-                            if control.is_cancelled() {
-                                break;
-                            }
-                            let listed = backend.list_files(&parent, control);
-                            if tx.send((parent, listed)).is_err() {
-                                break;
-                            }
+                            .pop_front();
+                        let Some(parent) = next else { break };
+                        if control.is_cancelled() {
+                            break;
+                        }
+                        let listed = backend.list_files(&parent, control);
+                        if tx.send((parent, listed)).is_err() {
+                            break;
                         }
                     });
                 }
-                let mut remaining = needed_parents.len();
-                while remaining > 0 {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok((parent, Ok(files))) => {
+                drop(tx);
+                let mut completed = 0;
+                while completed < total {
+                    let (parent, listed) = match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(result) => result,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            control.check_cancelled()?;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            control.check_cancelled()?;
+                            return Err(Error("Prüfung der Zielordner vorzeitig beendet.".into()));
+                        }
+                    };
+                    match listed {
+                        Ok(files) => {
                             destination_files.insert(
                                 parent,
                                 files
@@ -393,9 +448,8 @@ fn sync_run(
                                     .map(|file| (file.path, file.size))
                                     .collect(),
                             );
-                            remaining -= 1;
                         }
-                        Ok((parent, Err(error))) => {
+                        Err(error) => {
                             control.check_cancelled()?;
                             report.target_error(
                                 index,
@@ -406,13 +460,10 @@ fn sync_run(
                                 ),
                             );
                             listing_failed = true;
-                            remaining -= 1;
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            control.check_cancelled()?;
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                    completed += 1;
+                    progress(crate::Progress::CheckingDestination { completed, total });
                 }
                 Ok(())
             })?;
@@ -448,10 +499,6 @@ fn sync_run(
             }
         }
 
-        progress(crate::Progress::Checking {
-            completed: scanned.len(),
-            total: scanned.len(),
-        });
         control.checkpoint()?;
 
         // Phase 4: upload the queue with a bounded worker pool.
@@ -523,7 +570,12 @@ fn sync_run(
     }
 
     control.check_cancelled()?;
-    if report.errors.is_empty() && !config.folders.is_empty() {
+    if report.errors.is_empty()
+        && !config.folders.is_empty()
+        && (check == SyncCheck::Full
+            || report.has_changes()
+            || state.last_successful_sync(&config.targets)?.is_none())
+    {
         state.record_successful_sync(&config.targets)?;
     }
     Ok(())

@@ -11,8 +11,8 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use cloudsave_core::{
-    ChangeWatcher, Config, State, SyncMode, SyncReport, Target, TransferControl, TransferStatus,
-    WatchConfig, WatchEvent,
+    ChangeWatcher, Config, State, SyncCheck, SyncMode, SyncReport, Target, TransferControl,
+    TransferStatus, WatchConfig, WatchEvent,
 };
 
 #[derive(Clone)]
@@ -656,7 +656,7 @@ pub fn build(
     )]);
     interval_row.append(&interval_spin);
     settings_body.append(&interval_row);
-    let live_hint = gtk::Label::new(Some("Live-Sync erkennt Dateiänderungen und überträgt sie nach etwa 3 Sekunden Ruhezeit. Der zusätzliche Kontrollscan fängt verpasste Ereignisse auf; er bestimmt nicht die Live-Sync-Geschwindigkeit."));
+    let live_hint = gtk::Label::new(Some("Live-Sync überträgt Änderungen nach etwa 3 Sekunden Ruhezeit. Der Kontrollscan findet verpasste Änderungen. „Jetzt synchronisieren“ prüft zusätzlich alle Kopien am Ziel."));
     live_hint.set_wrap(true);
     live_hint.set_xalign(0.0);
     live_hint.add_css_class("supporting-text");
@@ -911,7 +911,7 @@ pub fn build(
         let ui = ui.clone();
         let state_path = state_path.clone();
         sync_btn.connect_clicked(move |_| {
-            trigger_sync(&config, &ui, &state_path);
+            trigger_sync(&config, &ui, &state_path, SyncCheck::Full);
         });
     }
 
@@ -937,7 +937,7 @@ pub fn build(
     scrolled.set_vexpand(true);
 
     if autostart {
-        trigger_sync(&config, &ui, &state_path);
+        trigger_sync(&config, &ui, &state_path, SyncCheck::Changes);
     }
 
     {
@@ -950,6 +950,7 @@ pub fn build(
         let mut watch_ready = false;
         let mut watch_error: Option<String> = None;
         let mut last = Instant::now();
+        let mut was_syncing = ui.control.borrow().is_some();
         let mut stats_updated = Instant::now();
         let mut has_work = config.borrow().has_sync_work();
         let owner = page.downgrade();
@@ -962,7 +963,12 @@ pub fn build(
                 stats_updated = Instant::now();
             }
             let cfg = config.borrow();
-            if ui.control.borrow().is_none() && has_work != cfg.has_sync_work() {
+            let syncing = ui.control.borrow().is_some();
+            if was_syncing && !syncing {
+                last = Instant::now();
+            }
+            was_syncing = syncing;
+            if !syncing && has_work != cfg.has_sync_work() {
                 has_work = cfg.has_sync_work();
                 show_idle_config(&cfg, &ui);
             }
@@ -1018,14 +1024,18 @@ pub fn build(
                     cfg.settings.sync_interval_minutes.max(1).saturating_mul(60),
                 );
             drop(cfg);
-            if ui.btn.is_sensitive() && (due || fallback_due || removal_requested.get()) {
+            if !syncing && ui.btn.is_sensitive() && (due || fallback_due || removal_requested.get())
+            {
                 removal_requested.set(false);
                 if fallback_due {
                     watcher.update(watch_config.clone());
                 }
                 pending = None;
-                last = Instant::now();
-                trigger_sync(&config, &ui, &state_path);
+                trigger_sync(&config, &ui, &state_path, SyncCheck::Changes);
+                was_syncing = ui.control.borrow().is_some();
+                if !was_syncing {
+                    last = Instant::now();
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -1289,13 +1299,7 @@ fn show_sync_errors(ui: &SyncUi, title: &str, message: &str, errors: &str) {
     ui.errors.set_visible(!errors.is_empty());
 }
 
-fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
-    let cfg = config.borrow().clone();
-    if cfg.targets.is_empty() || !cfg.has_sync_work() {
-        show_idle_config(&cfg, ui);
-        return;
-    }
-    ui.btn.set_sensitive(false);
+fn show_sync_start(ui: &SyncUi, check: SyncCheck) {
     set_status(ui, "busy");
     ui.title.set_text("Sync läuft");
     ui.sub.set_text("Dateien werden abgeglichen …");
@@ -1304,8 +1308,23 @@ fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
     ui.progress.set_text(Some("Abgleich läuft …"));
     ui.pause.set_label("Pausieren");
     ui.controls.set_sensitive(true);
-    for status in &ui.targets {
-        show_target_status(status, "Wird geprüft …", &[], false);
+    if check == SyncCheck::Full {
+        for status in &ui.targets {
+            show_target_status(status, "Wird geprüft …", &[], false);
+        }
+    }
+}
+
+fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path, check: SyncCheck) {
+    let cfg = config.borrow().clone();
+    if cfg.targets.is_empty() || !cfg.has_sync_work() {
+        show_idle_config(&cfg, ui);
+        return;
+    }
+    ui.btn.set_sensitive(false);
+    let mut visible_sync = check == SyncCheck::Full;
+    if visible_sync {
+        show_sync_start(ui, check);
     }
 
     let folders = cfg.folders.clone();
@@ -1314,7 +1333,8 @@ fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
     let state_path_owned = state_path.to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<SyncReport, String>>();
     std::thread::spawn(move || {
-        let res = crate::jobs::sync(&cfg, &state_path_owned, control).map_err(|e| e.to_string());
+        let res =
+            crate::jobs::sync(&cfg, &state_path_owned, control, check).map_err(|e| e.to_string());
         let _ = tx.send(res);
     });
 
@@ -1324,6 +1344,14 @@ fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
     glib::timeout_add_local(Duration::from_millis(150), move || match rx.try_recv() {
         Ok(Ok(mut report)) => {
             ui.control.borrow_mut().take();
+            if !visible_sync
+                && report.is_unchanged()
+                && !ui.banner.has_css_class("error")
+                && config.borrow().folders == folders
+            {
+                ui.btn.set_sensitive(true);
+                return glib::ControlFlow::Break;
+            }
             if !report.removed_folders.is_empty() {
                 let mut updated = config.borrow().clone();
                 updated.finish_folder_removals(&report.removed_folders);
@@ -1360,8 +1388,10 @@ fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
                     ("Sicherung unvollständig", false)
                 } else if source_error || config.folders != folders {
                     ("Abgleich unvollständig", false)
-                } else {
+                } else if check == SyncCheck::Full {
                     ("Sicherung geprüft", true)
+                } else {
+                    ("Abgleich abgeschlossen", true)
                 };
                 show_target_status(status, title, &result.errors, success);
             }
@@ -1413,6 +1443,13 @@ fn trigger_sync(config: &Rc<RefCell<Config>>, ui: &SyncUi, state_path: &Path) {
         }
         Err(mpsc::TryRecvError::Empty) => {
             if let Some(active) = crate::jobs::snapshot().active {
+                if !visible_sync {
+                    if !active.modifying_destination {
+                        return glib::ControlFlow::Continue;
+                    }
+                    show_sync_start(&ui, check);
+                    visible_sync = true;
+                }
                 if ui.sub.text() != active.entry.detail {
                     ui.sub.set_text(&active.entry.detail);
                     ui.sub.set_tooltip_text(Some(&active.entry.detail));

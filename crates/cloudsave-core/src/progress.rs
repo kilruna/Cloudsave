@@ -8,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Work units describe checked files, not a fabricated byte/throughput estimate.
+/// Progress phases report actual work units for the current operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Scanning,
     Checking { completed: usize, total: usize },
+    CheckingDestination { completed: usize, total: usize },
     Uploading { path: PathBuf, target: String },
     Downloading { path: PathBuf },
     Deleting { path: PathBuf, target: String },
