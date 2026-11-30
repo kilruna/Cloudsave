@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  pull_request_target:
+    types: [closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudsave-releases
+  queue: max
+
+jobs:
+  plan:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.merged &&
+       github.event.pull_request.base.ref == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref_name == github.event.repository.default_branch &&
+       github.ref_type == 'branch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Select a patch version for the merged commit
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+        shell: bash
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.tag_name, .target_commitish, .draft] | @tsv')
+          existing=$(awk -v commit="$COMMIT" \
+            '$2 == commit && $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ {print $1, $3}' \
+            <<< "$releases" | sort -V | tail -n 1)
+          read -r tag draft <<< "$existing"
+          if [[ -n "$tag" && "$draft" == false ]]; then
+            echo "$tag is already published for $COMMIT."
+            exit 0
+          fi
+          if [[ -z "$tag" ]]; then
+            tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name')
+            latest=$(printf '%s\n' "$tags" "$releases" | awk '{print $1}' \
+              | grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+              | sort -V | tail -n 1 || true)
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            tag="v${major:-0}.${minor:-0}.$((${patch:-0} + 1))"
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    uses: ./.github/workflows/flatpak.yml
+    with:
+      source-ref: ${{ needs.plan.outputs.commit }}
+      release-version: ${{ needs.plan.outputs.version }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cloudsave.flatpak
+      - name: Publish the bundle and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mv cloudsave.flatpak cloudsave-x86_64.flatpak
+          sha256sum cloudsave-x86_64.flatpak > cloudsave-x86_64.flatpak.sha256
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+              --title "Cloudsave ${TAG#v}" --generate-notes --draft
+          fi
+          [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"')" == "true $COMMIT" ]]
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            cloudsave-x86_64.flatpak cloudsave-x86_64.flatpak.sha256
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

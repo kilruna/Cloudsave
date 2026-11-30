@@ -163,49 +163,19 @@ Hinweise:
 - `flatpak/cargo-sources.json` (Output von `flatpak-cargo-generator`) wird committhet; der Schritt „Vendored Cargo-Sources aktuell“ stellt sicher, dass er bei `Cargo.lock`-Änderungen neu erzeugt wurde.
 - Actions: [flatpak/flatpak-github-actions](https://github.com/flatpak/flatpak-github-actions) (`flatpak-builder@v6`).
 
-## 7. Phase 3 – Release & Flathub (mit M3)
+## 7. Releases nach dem Merge
 
-`.github/workflows/release.yml`, läuft nur auf Tags `v*`:
+Der Workflow `.github/workflows/release.yml` startet nach jedem Merge in den
+Standardbranch. Er baut den exakten Merge-Commit und erhöht die Patch-Version
+des höchsten vorhandenen Release-Tags. Die Versionsnummer wird beim Build in
+Cargo und in die AppStream-Metadaten übernommen.
 
-```yaml
-name: Release
+Der Workflow veröffentlicht das Release erst, wenn das Flatpak und seine
+SHA-256-Prüfsumme hochgeladen sind. Beide Dateien verwenden die Namen, die auf
+der Downloadseite verlinkt sind. Bei einem Fehler kann der Lauf in GitHub Actions
+erneut gestartet werden. Ein bereits veröffentlichter Commit wird übersprungen.
 
-on:
-  push:
-    tags:
-      - 'v*'
-
-permissions:
-  contents: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
-jobs:
-  release:
-    name: Release
-    runs-on: ubuntu-latest
-    environment: release
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
-      options: --privileged
-    steps:
-      - uses: actions/checkout@v7
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          manifest-path: flatpak/org.cloudsave.Cloudsave.yml
-          bundle: cloudsave.flatpak
-      - run: sha256sum cloudsave.flatpak > cloudsave.flatpak.sha256
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            cloudsave.flatpak
-            cloudsave.flatpak.sha256
-```
-
-- Das GitHub-`environment: release` kann in den Repo-Einstellungen Required Reviewers bekommen – so wird kein Release ohne Freigabe gebaut.
-- Flathub-Veröffentlichung läuft separat über das Flathub-Repo (`flathub/org.cloudsave.Cloudsave`), das auf den Tag im GitHub-Repo zeigt; optional direkter Deploy per `flatpak/flatpak-github-actions/flat-manager@v6` mit Token aus dem Secret `FLATHUB_TOKEN`.
+Flathub-Veröffentlichungen laufen separat.
 
 ## 8. Abhängigkeiten aktuell halten
 

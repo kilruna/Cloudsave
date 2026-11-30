@@ -12,12 +12,20 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/flatpak.yml'
+  workflow_call:
+    inputs:
+      source-ref:
+        type: string
+        required: true
+      release-version:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.source-ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,6 +39,14 @@ jobs:
       options: --privileged --volume /var/lib/flatpak
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+          persist-credentials: false
+      - name: Set the release version
+        if: inputs.release-version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: python3 .github/scripts/stamp-release.py "$RELEASE_VERSION"
       - name: Vendored Cargo-Sources aktuell
         run: |
           python3 -m pip install --quiet flatpak-cargo-generator
