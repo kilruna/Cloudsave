@@ -14,6 +14,7 @@ pub enum Progress {
     Scanning,
     Checking { completed: usize, total: usize },
     CheckingDestination { completed: usize, total: usize },
+    Verifying { path: PathBuf, target: String },
     Uploading { path: PathBuf, target: String },
     Downloading { path: PathBuf },
     Deleting { path: PathBuf, target: String },

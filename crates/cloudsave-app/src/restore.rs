@@ -12,6 +12,14 @@ use std::{
     time::Duration,
 };
 
+pub(crate) fn file_count(count: usize) -> String {
+    if count == 1 {
+        "1 Datei".into()
+    } else {
+        format!("{count} Dateien")
+    }
+}
+
 fn background<T: Send + 'static>(
     task: impl FnOnce() -> cloudsave_core::Result<T> + Send + 'static,
     done: impl Fn(cloudsave_core::Result<T>) + 'static,
@@ -267,17 +275,17 @@ impl RestoreView {
                 root.set_sensitive(true);
                 let message = match result {
                     Ok(report) if report.cancelled => format!(
-                        "Wiederherstellung abgebrochen · {} Datei(en) wiederhergestellt",
-                        report.restored
+                        "Wiederherstellung abgebrochen · {} wiederhergestellt",
+                        file_count(report.restored)
                     ),
                     Ok(report) if report.errors.is_empty() => format!(
-                        "{} Datei(en) wiederhergestellt · {}",
-                        report.restored,
+                        "{} wiederhergestellt · {}",
+                        file_count(report.restored),
                         crate::jobs::format_bytes(report.bytes as f64)
                     ),
                     Ok(report) => format!(
-                        "{} Datei(en) wiederhergestellt · {} Fehler\n{}",
-                        report.restored,
+                        "{} wiederhergestellt · {} Fehler\n{}",
+                        file_count(report.restored),
                         report.errors.len(),
                         report.errors.join("\n")
                     ),

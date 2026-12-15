@@ -1,6 +1,5 @@
 use crate::{backend_for, Error, Result, Target, TransferControl};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,24 +23,6 @@ pub(crate) struct RestoredCopy {
     size: u64,
     mtime: i64,
     hash: String,
-}
-
-struct DigestWriter<'a, 'b> {
-    file: &'a mut fs::File,
-    hash: blake3::Hasher,
-    transfer: &'a crate::progress::FileTransfer<'b>,
-}
-impl Write for DigestWriter<'_, '_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.transfer.check_cancelled()?;
-        let written = self.file.write(bytes)?;
-        self.hash.update(&bytes[..written]);
-        self.transfer.wrote(written);
-        Ok(written)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
 }
 
 /// Adopt only successfully downloaded files. A following sync can skip their
@@ -243,16 +224,13 @@ pub(crate) fn restore_entries(
             let mut temporary = tempfile::Builder::new()
                 .prefix(".cloudsave-restore-")
                 .tempfile_in(parent)?;
-            let transfer = control.begin_file(&file.path, file.size);
-            let (written, hash) = {
-                let mut writer = DigestWriter {
-                    file: temporary.as_file_mut(),
-                    hash: blake3::Hasher::new(),
-                    transfer: &transfer,
-                };
-                let written = backend.download(&file.path, &mut writer)?;
-                (written, writer.hash.finalize().to_hex().to_string())
-            };
+            let (written, hash) = crate::backend::download_hashed(
+                backend,
+                &file.path,
+                file.size,
+                temporary.as_file_mut(),
+                control,
+            )?;
             if file.size.is_some_and(|size| size != written) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,

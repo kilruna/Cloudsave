@@ -54,6 +54,7 @@ Run `flatpak info org.cloudsave.Cloudsave` for installation details. For termina
 - **Multiple sources and destinations.** Add as many source folders as you need, and use their checkboxes to pause or resume backups.
 - **Automatic change detection.** Cloudsave combines filesystem events with a periodic scan and batches changes before transferring them.
 - **Incremental transfers.** Cloudsave copies new or changed files and repairs missing copies of files still present in the source.
+- **Manual integrity checks.** **Jetzt synchronisieren** (Sync now) and `cloudsave-cli sync` compare existing copies of unchanged files with the BLAKE3 hashes in the local sync database. Cloudsave repairs mismatches from the corresponding source. For WebDAV, this downloads the contents of each file being checked and may use significant bandwidth. Automatic sync skips this content check.
 - **Credentials in your keyring.** Cloudsave stores WebDAV passwords in the system keyring and removes legacy password files after successful migration.
 - **Autostart and background sync.** Cloudsave can start hidden with `--background`. When background mode is enabled, closing the window hides it while sync continues. On supported desktops, the orange tray icon opens a menu with active transfers and the eight most recent jobs. Use **Cloudsave öffnen** (Open Cloudsave) to show the same window, or **Beenden** (Quit) to exit. With background mode off, closing the window exits the app.
 - **Responsive during transfers.** Uploads and downloads run outside the UI thread.

@@ -53,6 +53,44 @@ pub trait Backend: Sync {
     }
 }
 
+struct DigestWriter<'a, 'b> {
+    file: &'a mut dyn Write,
+    hash: blake3::Hasher,
+    transfer: &'a crate::progress::FileTransfer<'b>,
+}
+impl Write for DigestWriter<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.transfer.check_cancelled()?;
+        let written = self.file.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.transfer.wrote(written);
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Stream a restore or verification through the same cancellable digest writer.
+/// A fresh transfer and digest are created for every retry.
+pub(crate) fn download_hashed(
+    backend: &dyn Backend,
+    path: &Path,
+    size: Option<u64>,
+    output: &mut dyn Write,
+    control: &TransferControl,
+) -> io::Result<(u64, String)> {
+    let transfer = control.begin_file(path, size);
+    let mut writer = DigestWriter {
+        file: output,
+        hash: blake3::Hasher::new(),
+        transfer: &transfer,
+    };
+    let written = backend.download(path, &mut writer)?;
+    control.check_cancelled()?;
+    Ok((written, writer.hash.finalize().to_hex().to_string()))
+}
+
 pub struct LocalBackend {
     root: PathBuf,
 }
