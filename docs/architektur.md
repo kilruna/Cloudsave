@@ -14,10 +14,20 @@ WebDAV verwendet exklusiven temporären PUT und MOVE. Der Backup-Modus erhält l
 entfernte Dateien; Spiegelung löscht nur nach vollständigem erfolgreichem Quellscan.
 Ausschlüsse werden auch vor Löschentscheidungen beachtet.
 
-Pro Endpunkt laufen Ziel-Listings und Uploads mit begrenzter Parallelität (4 Worker);
+Pro Endpunkt laufen Ziel-Listings, Inhaltsprüfungen und Uploads mit begrenzter Parallelität (4 Worker);
 State-Updates, Fortschritt und Fehlerbericht bleiben auf dem aufrufenden Thread. WebDAV
 legt jedes Verzeichnis pro Sync-Lauf nur einmal per MKCOL an, und der State schreibt
 in WAL-Modus, damit der Abgleich vieler Dateien kein fsync pro Datei mehr kostet.
+
+Bei „Jetzt synchronisieren“ und `cloudsave-cli sync` liest Cloudsave vorhandene
+Kopien unveränderter Quelldateien und vergleicht den BLAKE3-Wert mit dem beim
+Upload oder Restore gespeicherten Wert. Die Prüfung verarbeitet die Daten
+blockweise. WebDAV überträgt dafür die vollständigen Dateiinhalte per GET.
+Bei abweichender Prüfsumme ersetzt der reguläre Upload die Kopie aus der Quelle.
+Bei Lesefehlern meldet die App den Fehler und verhindert Spiegellöschungen
+für die betroffene Quelle am betroffenen Ziel. Automatische Läufe verzichten
+auf diese Inhaltsprüfung. Dateien, die ausschließlich in einer Sicherung
+existieren, liegen außerhalb des Abgleichs mit den aktiven Quellen.
 
 `Backend::list` und `Backend::download` ermöglichen Wiederherstellung von lokalen
 und WebDAV-Zielen. DAV-Listen werden rekursiv mit Depth 1 innerhalb desselben

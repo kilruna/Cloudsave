@@ -22,6 +22,7 @@ fn handle_conn(stream: TcpStream, srv_root: &Path) {
 
 #[derive(PartialEq, Eq)]
 enum Fault {
+    Forbidden,
     HttpError,
     TruncatedBody,
 }
@@ -87,6 +88,8 @@ fn handle_conn_mode(
     let fault = fail(&method, rel.as_ref());
     let (status, reason, extra) = if fault == Some(Fault::HttpError) {
         (500, "Injected failure", None)
+    } else if fault == Some(Fault::Forbidden) {
+        (403, "Forbidden", None)
     } else {
         match method.as_str() {
             "GET" if fs_path.is_file() => (200, "OK", None),
@@ -701,4 +704,68 @@ fn webdav_sync_creates_each_directory_once_instead_of_mkcol_per_file() {
     // One MKCOL per directory plus the catalog folder, not one per file.
     let count = mkcols.load(Ordering::SeqCst);
     assert!(count <= 5, "unexpected MKCOL request count: {count}");
+}
+
+#[test]
+fn full_check_never_repairs_on_read_failure_and_retries_with_a_fresh_digest() {
+    std::env::set_var("CLOUDSAVE_WEBDAV_PASSWORD", "pw");
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let remote = temp.path().join("remote");
+    let state = temp.path().join("state.db");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("save"), b"correct").unwrap();
+    fs::write(source.join("other"), b"must survive").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/dav", listener.local_addr().unwrap());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let root = remote.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            handle_conn_mode(stream, &root, |method, path| {
+                if method == "GET" && path == "dav/source/save" {
+                    return match counter.fetch_add(1, Ordering::Relaxed) {
+                        0 => Some(Fault::Forbidden),
+                        1 => Some(Fault::TruncatedBody),
+                        _ => None,
+                    };
+                }
+                None
+            });
+        }
+    });
+    let config = Config {
+        folders: vec![source.clone()],
+        targets: vec![Target::Webdav {
+            url,
+            user: "qa".into(),
+        }],
+        settings: Settings {
+            sync_mode: SyncMode::Mirror,
+            ..Settings::default()
+        },
+    };
+    assert_eq!(sync(&config, &state).unwrap().uploaded, 2);
+    fs::remove_file(source.join("other")).unwrap();
+    let copy = remote.join("dav/source/save");
+    let failed = sync(&config, &state).unwrap();
+    assert_eq!(failed.errors.len(), 1);
+    assert!(failed.errors[0].contains("403") && failed.errors[0].contains("save"));
+    assert_eq!((failed.uploaded, failed.skipped, failed.deleted), (0, 0, 0));
+    assert_eq!(fs::read(&copy).unwrap(), b"correct");
+    assert!(remote.join("dav/source/other").is_file());
+
+    let retried = sync(&config, &state).unwrap();
+    assert!(retried.errors.is_empty(), "{:?}", retried.errors);
+    assert_eq!(
+        (retried.uploaded, retried.skipped, retried.deleted),
+        (0, 1, 1)
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    fs::write(&copy, b"Correct").unwrap();
+    let repaired = sync(&config, &state).unwrap();
+    assert!(repaired.errors.is_empty(), "{:?}", repaired.errors);
+    assert_eq!(repaired.uploaded, 1);
+    assert_eq!(fs::read(copy).unwrap(), b"correct");
 }

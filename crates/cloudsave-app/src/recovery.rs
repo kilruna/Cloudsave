@@ -1,10 +1,19 @@
 //! Guided whole-folder recovery before the first sync (also after a restart).
+use crate::restore::file_count;
 use adw::prelude::*;
 use cloudsave_core::{BackupFolder, BackupInventory, Config, RestoreLocation, SyncMode, Target};
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
+
+fn kept_files(count: usize) -> String {
+    if count == 1 {
+        "1 vorhandene Datei behalten".into()
+    } else {
+        format!("{count} vorhandene Dateien behalten")
+    }
+}
 
 type ChosenPath = (PathBuf, PathBuf); // approved root and a validated relative path
 struct Folder {
@@ -165,7 +174,7 @@ pub fn page(
     title.add_css_class("title-1");
     title.set_xalign(0.0);
     content.append(&title);
-    let hint = gtk::Label::new(Some(&format!("{} Dateien · {} Ordner. Möchtest du deinen bisherigen PC wiederherstellen oder die Sicherung in einen separaten Ordner laden? Vorhandene Dateien bleiben erhalten. Bis zum Abschluss wird nichts hochgeladen oder gespiegelt.", inventory.files.len(), inventory.folders.len())));
+    let hint = gtk::Label::new(Some(&format!("{} · {} Ordner. Möchtest du deinen bisherigen PC wiederherstellen oder die Sicherung in einen separaten Ordner laden? Vorhandene Dateien bleiben erhalten. Bis zum Abschluss wird nichts hochgeladen oder gespiegelt.", file_count(inventory.files.len()), inventory.folders.len())));
     hint.set_wrap(true);
     hint.set_xalign(0.0);
     content.append(&hint);
@@ -380,8 +389,8 @@ pub fn page(
                 let report = crate::jobs::restore(&target, cloudsave_core::TransferControl::default(), |job| {
                     cloudsave_core::restore_mapped_controlled(&target, &files, &locations, job.control(), |progress| job.progress(progress))
                 })?;
-                if report.cancelled { return Err(cloudsave_core::Error(format!("Auftrag abgebrochen · {} Dateien wiederhergestellt", report.restored))); }
-                if !report.errors.is_empty() { return Err(cloudsave_core::Error(format!("{} Dateien geladen, {} vorhandene behalten. {} Fehler:\n{}", report.restored, report.skipped, report.errors.len(), report.errors.join("\n")))); }
+                if report.cancelled { return Err(cloudsave_core::Error(format!("Auftrag abgebrochen · {} wiederhergestellt", file_count(report.restored)))); }
+                if !report.errors.is_empty() { return Err(cloudsave_core::Error(format!("{} geladen, {}. {} Fehler:\n{}", file_count(report.restored), kept_files(report.skipped), report.errors.len(), report.errors.join("\n")))); }
                 let mut config = config;
                 if originals {
                     config.folders.retain(|path| {
@@ -408,7 +417,7 @@ pub fn page(
                 content.set_sensitive(true);
                 match result {
                     Ok((config, report)) => {
-                        state.error(&format!("{} Dateien wiederhergestellt · {} vorhandene Dateien behalten. {}", report.restored, report.skipped, if config.settings.auto_sync { "Live-Sync wird im Backup-Modus fortgesetzt." } else { "Live-Sync bleibt pausiert; du kannst ihn in der Übersicht einschalten." }));
+                        state.error(&format!("{} wiederhergestellt · {}. {}", file_count(report.restored), kept_files(report.skipped), if config.settings.auto_sync { "Live-Sync wird im Backup-Modus fortgesetzt." } else { "Live-Sync bleibt pausiert; du kannst ihn in der Übersicht einschalten." }));
                         let mut child = content.first_child();
                         while let Some(widget) = child {
                             widget.set_sensitive(false);

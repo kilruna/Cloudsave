@@ -755,3 +755,62 @@ fn many_files_upload_in_parallel_and_stay_consistent_in_state() {
     );
     assert!(!dst.join("quelle/d/file-0.txt").exists());
 }
+
+#[test]
+fn full_check_repairs_only_corrupt_copies_and_preserves_backup_only_files() {
+    use cloudsave_core::{sync_with_check, Progress, SyncCheck, TransferControl};
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    let state = temp.path().join("state.db");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("save"), b"correct").unwrap();
+    fs::write(source.join("old"), b"retained").unwrap();
+    let mut config = make_config(&source, &first);
+    config.settings.sync_mode = SyncMode::Backup;
+    config.targets.push(Target::Local {
+        path: second.clone(),
+    });
+    assert_eq!(sync(&config, &state).unwrap().uploaded, 4);
+
+    fs::remove_file(source.join("old")).unwrap();
+    let damaged = first.join("source/save");
+    fs::write(&damaged, b"Correct").unwrap();
+    let automatic = sync_with_check(
+        &config,
+        &state,
+        &TransferControl::default(),
+        SyncCheck::Changes,
+        |phase| assert!(!matches!(phase, Progress::Verifying { .. })),
+    )
+    .unwrap();
+    assert!(automatic.is_unchanged());
+    assert_eq!(fs::read(&damaged).unwrap(), b"Correct");
+
+    let mut verified = 0;
+    let repaired = sync_with_check(
+        &config,
+        &state,
+        &TransferControl::default(),
+        SyncCheck::Full,
+        |phase| {
+            if let Progress::Verifying { path, .. } = phase {
+                assert_eq!(path, Path::new("source/save"));
+                verified += 1;
+            }
+        },
+    )
+    .unwrap();
+    assert!(repaired.errors.is_empty(), "{:?}", repaired.errors);
+    assert_eq!(verified, 2);
+    assert_eq!(
+        (repaired.uploaded, repaired.skipped, repaired.bytes),
+        (1, 1, 7)
+    );
+    for root in [&first, &second] {
+        assert_eq!(fs::read(root.join("source/save")).unwrap(), b"correct");
+        assert_eq!(fs::read(root.join("source/old")).unwrap(), b"retained");
+    }
+    assert!(sync(&config, &state).unwrap().is_unchanged());
+}

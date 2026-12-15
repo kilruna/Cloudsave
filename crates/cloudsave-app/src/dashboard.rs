@@ -323,6 +323,26 @@ fn remove_button(label: &str) -> gtk::Button {
     remove
 }
 
+// Keep long folder names and endpoint paths readable at narrow widths.
+// Let the heading wrap like the body instead of measuring it as one line.
+fn removal_dialog(title: &str, message: &str, targets: &str) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::new(None, None);
+    dialog.set_title(title);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    for text in [title, message, targets] {
+        let label = gtk::Label::new(Some(text));
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_justify(gtk::Justification::Center);
+        if text == title {
+            label.add_css_class("title-2");
+        }
+        content.append(&label);
+    }
+    dialog.set_extra_child(Some(&content));
+    dialog
+}
+
 fn confirm_target_removal(
     window: &gtk::Window,
     nav: &adw::NavigationView,
@@ -330,11 +350,11 @@ fn confirm_target_removal(
     target: &Target,
     progress: &gtk::ProgressBar,
 ) {
-    let detail = format!(
-        "{}\n\nCloudsave beendet die Sicherung an diesem Ziel. Vorhandene Sicherungen am Ziel bleiben erhalten.",
-        cloudsave_core::target_label(target)
+    let dialog = removal_dialog(
+        "Endpunkt entfernen?",
+        "Cloudsave beendet die Sicherung an diesem Ziel. Vorhandene Sicherungen am Ziel bleiben erhalten.",
+        &cloudsave_core::target_label(target),
     );
-    let dialog = adw::AlertDialog::new(Some("Endpunkt entfernen?"), Some(&detail));
     dialog.add_responses(&[("cancel", "Abbrechen"), ("remove", "Endpunkt entfernen")]);
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
@@ -417,6 +437,7 @@ pub fn build(
     summary.append(&status_text);
     banner.append(&summary);
     let sync_btn = gtk::Button::with_label("Jetzt synchronisieren");
+    sync_btn.set_tooltip_text(Some("Prüft auch den Inhalt vorhandener Kopien. Für WebDAV werden diese Dateien heruntergeladen."));
     sync_btn.add_css_class("suggested-action");
     sync_btn.add_css_class("primary-action");
     let actions = adw::WrapBox::new();
@@ -656,7 +677,7 @@ pub fn build(
     )]);
     interval_row.append(&interval_spin);
     settings_body.append(&interval_row);
-    let live_hint = gtk::Label::new(Some("Live-Sync überträgt Änderungen nach etwa 3 Sekunden Ruhezeit. Der Kontrollscan findet verpasste Änderungen. „Jetzt synchronisieren“ prüft zusätzlich alle Kopien am Ziel."));
+    let live_hint = gtk::Label::new(Some("Live-Sync überträgt Änderungen nach etwa 3 Sekunden Ruhezeit. Der Kontrollscan findet verpasste Änderungen. „Jetzt synchronisieren“ prüft zusätzlich die Inhalte vorhandener Kopien und repariert Abweichungen. Bei WebDAV werden die geprüften Dateien dafür heruntergeladen."));
     live_hint.set_wrap(true);
     live_hint.set_xalign(0.0);
     live_hint.add_css_class("supporting-text");
@@ -1235,8 +1256,8 @@ impl FolderList {
             }
 
             let targets = config.targets.iter().map(cloudsave_core::target_label).collect::<Vec<_>>().join("\n");
-            let message = format!("Cloudsave entfernt die zugeordneten Sicherungskopien beim nächsten Sync an diesen Endpunkten. Deine lokalen Originaldateien bleiben erhalten.\n\n{targets}");
-            let dialog = adw::AlertDialog::new(Some(&format!("„{name}“ aus der Sicherung entfernen?")), Some(&message));
+            let message = "Cloudsave entfernt die zugeordneten Sicherungskopien beim nächsten Sync an diesen Endpunkten. Deine lokalen Originaldateien bleiben erhalten.";
+            let dialog = removal_dialog(&format!("„{name}“ aus der Sicherung entfernen?"), message, &targets);
             dialog.add_responses(&[("cancel", "Abbrechen"), ("remove", "Ordner und Kopien entfernen")]);
             dialog.set_close_response("cancel");
             dialog.set_default_response(Some("cancel"));

@@ -171,3 +171,34 @@ dabei durch eine Erfolgssimulation ersetzt.
 Diese Suite prüft das D-Bus-Protokoll und die native GTK-Lebensdauer. Darstellung
 und Klickverhalten im echten Plasma-/GNOME-Panel sowie die installierte Flatpak
 unter Wayland bleiben manuell zu prüfen.
+
+## Sicherungen und Wiederherstellung
+
+`run_backup_tests.py` ergänzt die beiden nativen Suiten um die Fälle QA-02,
+QA-05, QA-08 und QA-09 aus dem [QA-Plan](../../docs/qa-plan.md). Der Test
+startet einen eigenen WebDAV-Testserver auf 127.0.0.1. Wie bei der nativen
+GTK-Suite muss die aufrufende Umgebung den externen Netzwerkzugriff isolieren.
+Loopback muss aktiv bleiben. Die Suiten nacheinander starten, da sie dieselbe
+GTK-Testbibliothek kompilieren.
+
+Nach `cargo build --workspace --locked` in der isolierten Testumgebung ausführen.
+
+```sh
+run_dir="$(mktemp -d)"
+mkdir "$run_dir/tmp"
+TMPDIR="$run_dir/tmp" GSK_RENDERER=cairo xvfb-run -a \
+  /usr/bin/python3 tests/ui/run_backup_tests.py \
+  --binary target/debug/cloudsave --output "$run_dir/results"
+```
+
+Die CLI muss neben der GTK-Anwendung liegen. Das Skript legt pro Szenario
+eigene Testprofile an. Vor der Wiederherstellung löscht es sein temporäres
+Quellprofil samt Zustandsdatenbank. `expected.json`, `local.json` und
+`webdav.json` enthalten pro Pfad die Größe und den SHA-256-Wert. Die beiden
+`*-diff.json` listen Abweichungen auf.
+
+`results.json` unterscheidet bestandene Prüfungen (`PASS`), Fehler bei der
+Ausführung oder bei Zusicherungen (`FAIL`) und abweichende wiederhergestellte
+Inhalte nach der gezielten Änderung eines Bytes (`FINDING`). Das Skript
+liefert bei einem Fehler oder Befund den Exitcode 1. Für die Einordnung von
+`same_size` zusätzlich die erfassten Statusmeldungen und Prüfsummen lesen.

@@ -304,6 +304,9 @@ impl Job {
             Progress::CheckingDestination { completed, total } => {
                 format!("{completed}/{total} Zielordner geprüft")
             }
+            Progress::Verifying { path, target } => {
+                format!("Inhalt prüfen · {} · {target}", path.display())
+            }
             Progress::Uploading { path, target } => {
                 format!("Upload: {} → {target}", path.display())
             }
@@ -372,6 +375,9 @@ impl Job {
 fn notify_failure(label: &'static str) {
     glib::idle_add_once(move || {
         if let Some(app) = gio::Application::default() {
+            if !app.is_registered() || app.dbus_connection().is_none() {
+                return;
+            }
             let notification = gio::Notification::new(&format!("{label} mit Fehlern"));
             notification.set_body(Some("Öffne Cloudsave, um den Auftrag zu prüfen."));
             notification.set_default_action("app.open");

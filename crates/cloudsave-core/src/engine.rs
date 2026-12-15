@@ -65,6 +65,20 @@ struct FileTask {
     source: PathBuf,
     owner: Option<PathBuf>,
     refresh_mtime: bool,
+    verify_hash: Option<String>,
+}
+
+impl FileTask {
+    fn record_unchanged(&self, state: &State, report: &mut SyncReport) -> Result<()> {
+        if self.refresh_mtime {
+            state.update_mtime(&self.skey, self.mtime)?;
+        }
+        if self.owner.as_ref() != Some(&self.source) {
+            state.set_source(&self.skey, &self.source)?;
+        }
+        report.skipped += 1;
+        Ok(())
+    }
 }
 
 pub(crate) fn mtime_stamp(meta: &fs::Metadata) -> i64 {
@@ -306,7 +320,7 @@ fn sync_run(
         // Phase 1: classify every scanned file against the persisted state. The
         // destination listings and uploads are batched afterwards so they can run
         // with bounded parallelism instead of one request per file.
-        let mut verify: Vec<FileTask> = Vec::new();
+        let mut verify = Vec::new();
         let mut pending: Vec<FileTask> = Vec::new();
         let mut needed_parents: Vec<PathBuf> = Vec::new();
         let mut seen_parents = HashSet::new();
@@ -332,13 +346,13 @@ fn sync_run(
                 deletable_sources.remove(source);
                 continue;
             }
-            let (unchanged, refresh_mtime) = match state.get(&skey)? {
+            let (known_hash, refresh_mtime) = match state.get(&skey)? {
                 Some(entry) if entry.size == *size && entry.mtime == *mtime && *mtime != 0 => {
-                    (true, false)
+                    (Some(entry.hash), false)
                 }
                 Some(entry) if entry.size == *size => match file_hash(abs, control) {
-                    Ok(hash) if hash == entry.hash => (true, true),
-                    Ok(_) => (false, false),
+                    Ok(hash) if hash == entry.hash => (Some(hash), true),
+                    Ok(_) => (None, false),
                     Err(error) => {
                         control.check_cancelled()?;
                         deletable_sources.remove(source);
@@ -353,9 +367,9 @@ fn sync_run(
                         continue;
                     }
                 },
-                Some(_) | None => (false, false),
+                Some(_) | None => (None, false),
             };
-            if unchanged && !verify_unchanged && owner.as_ref() == Some(source) {
+            if known_hash.is_some() && !verify_unchanged && owner.as_ref() == Some(source) {
                 if refresh_mtime {
                     state.update_mtime(&skey, *mtime)?;
                 }
@@ -371,8 +385,9 @@ fn sync_run(
                 source: source.clone(),
                 owner,
                 refresh_mtime,
+                verify_hash: None,
             };
-            if unchanged {
+            if let Some(hash) = known_hash {
                 let parent = Path::new(key)
                     .parent()
                     .expect("scanned files have a folder namespace")
@@ -380,7 +395,7 @@ fn sync_run(
                 if seen_parents.insert(parent.clone()) {
                     needed_parents.push(parent);
                 }
-                verify.push(task);
+                verify.push((task, hash));
             } else {
                 pending.push(task);
             }
@@ -472,9 +487,9 @@ fn sync_run(
             continue 'targets;
         }
 
-        // Phase 3: confirm the unchanged candidates against the listings; missing
-        // copies join the upload queue.
-        for task in verify {
+        // Phase 3: missing or truncated copies need an upload. Full checks also
+        // stream apparently intact copies through BLAKE3 in the transfer pool.
+        for (mut task, hash) in verify {
             control.checkpoint()?;
             let relative = Path::new(&task.key);
             let parent = relative
@@ -487,21 +502,18 @@ fn sync_run(
                 .get(relative)
                 .is_some_and(|length| length.is_none_or(|length| length == task.size as u64))
             {
-                if task.refresh_mtime {
-                    state.update_mtime(&task.skey, task.mtime)?;
+                if check == SyncCheck::Changes {
+                    task.record_unchanged(&state, report)?;
+                    continue;
                 }
-                if task.owner.as_ref() != Some(&task.source) {
-                    state.set_source(&task.skey, &task.source)?;
-                }
-                report.skipped += 1;
-            } else {
-                pending.push(task);
+                task.verify_hash = Some(hash);
             }
+            pending.push(task);
         }
 
         control.checkpoint()?;
 
-        // Phase 4: upload the queue with a bounded worker pool.
+        // Phase 4: verify and upload using a single bounded worker pool.
         let mut ctx = TargetCtx {
             target,
             index,
@@ -511,7 +523,7 @@ fn sync_run(
             report,
             deletable_sources: &mut deletable_sources,
         };
-        if upload_pending(&*backend, &mut ctx, &pending)? {
+        if transfer_pending(&*backend, &mut ctx, &pending)? {
             continue 'targets;
         }
         if report.targets[index].errors.is_empty()
@@ -634,13 +646,15 @@ fn remove_backup_folder(
     )
 }
 
-enum UploadMsg {
-    Started(usize),
+enum TransferMsg {
+    Verifying(usize),
+    Verified(usize),
+    Uploading(usize),
     Skipped,
     Done(usize, std::io::Result<(u64, String)>),
 }
 
-/// Mutable per-target state shared by the upload pool's calling thread.
+/// Mutable per-target state shared by the transfer pool's calling thread.
 struct TargetCtx<'a> {
     target: &'a Target,
     index: usize,
@@ -651,10 +665,10 @@ struct TargetCtx<'a> {
     deletable_sources: &'a mut HashSet<PathBuf>,
 }
 
-/// Upload the queued files with a bounded worker pool. State updates, progress
+/// Verify or upload queued files with a bounded worker pool. State updates, progress
 /// and the report stay on the calling thread. Returns true when a temporary
 /// error aborted the rest of the target.
-fn upload_pending(
+fn transfer_pending(
     backend: &dyn Backend,
     ctx: &mut TargetCtx,
     pending: &[FileTask],
@@ -679,14 +693,39 @@ fn upload_pending(
                     .pop_front();
                 let Some(i) = next else { break };
                 if stop.load(Ordering::Relaxed) || control.is_cancelled() {
-                    let _ = tx.send(UploadMsg::Skipped);
+                    let _ = tx.send(TransferMsg::Skipped);
                     continue;
                 }
                 let task = &pending[i];
+                if let Some(expected) = &task.verify_hash {
+                    let result = retry::run(control, || {
+                        let _ = tx.send(TransferMsg::Verifying(i));
+                        crate::backend::download_hashed(
+                            backend,
+                            Path::new(&task.key),
+                            Some(task.size as u64),
+                            &mut std::io::sink(),
+                            control,
+                        )
+                    });
+                    match result {
+                        Ok((_, hash)) if &hash == expected => {
+                            let _ = tx.send(TransferMsg::Verified(i));
+                            continue;
+                        }
+                        // A read error is not proof of corruption. Preserve the copy
+                        // and report the failure instead of overwriting it.
+                        Err(error) => {
+                            let _ = tx.send(TransferMsg::Done(i, Err(error)));
+                            continue;
+                        }
+                        Ok(_) => {} // Repair a confirmed mismatch via the atomic upload.
+                    }
+                }
                 // Announce the file only once its transfer has actually begun, so
                 // the progress label always names a file that is really uploading.
                 let started = || {
-                    let _ = tx.send(UploadMsg::Started(i));
+                    let _ = tx.send(TransferMsg::Uploading(i));
                 };
                 let result = upload_one(
                     backend,
@@ -697,21 +736,31 @@ fn upload_pending(
                     control,
                     &started,
                 );
-                let _ = tx.send(UploadMsg::Done(i, result));
+                let _ = tx.send(TransferMsg::Done(i, result));
             });
         }
         let mut outstanding = pending.len();
         let mut abort = false;
         while outstanding > 0 {
             match rx.recv() {
-                Ok(UploadMsg::Skipped) => outstanding -= 1,
-                Ok(UploadMsg::Started(i)) => {
+                Ok(TransferMsg::Skipped) => outstanding -= 1,
+                Ok(TransferMsg::Verifying(i)) => {
+                    (ctx.progress)(crate::Progress::Verifying {
+                        path: PathBuf::from(&pending[i].key),
+                        target: target_label(ctx.target),
+                    });
+                }
+                Ok(TransferMsg::Verified(i)) => {
+                    outstanding -= 1;
+                    pending[i].record_unchanged(ctx.state, ctx.report)?;
+                }
+                Ok(TransferMsg::Uploading(i)) => {
                     (ctx.progress)(crate::Progress::Uploading {
                         path: PathBuf::from(&pending[i].key),
                         target: target_label(ctx.target),
                     });
                 }
-                Ok(UploadMsg::Done(i, result)) => {
+                Ok(TransferMsg::Done(i, result)) => {
                     outstanding -= 1;
                     let task = &pending[i];
                     match result {
